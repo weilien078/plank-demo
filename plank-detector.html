@@ -230,8 +230,66 @@
   }
 
   @media (min-width: 480px) {
-    .controls { grid-template-columns: 1fr 1fr; }
+    .controls { grid-template-columns: 1fr 1fr 1fr; }
   }
+
+  /* Audio / voice toggle row */
+  .audio-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    background: var(--cream-deep);
+    border: 1.5px solid var(--chestnut);
+    border-radius: 14px;
+    padding: 10px 14px;
+  }
+
+  .audio-row label {
+    font-family: 'DM Mono', monospace;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--chestnut);
+    flex: 1;
+  }
+
+  .toggle {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 44px;
+    height: 24px;
+    background: var(--bone);
+    border: 1.5px solid var(--chestnut);
+    border-radius: 999px;
+    position: relative;
+    cursor: pointer;
+    transition: background 0.2s ease;
+  }
+
+  .toggle::before {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 18px;
+    height: 18px;
+    background: var(--chestnut);
+    border-radius: 50%;
+    transition: transform 0.2s ease;
+  }
+
+  .toggle:checked { background: var(--rust); }
+  .toggle:checked::before { transform: translateX(20px); background: var(--bone); }
+
+  .btn.danger {
+    background: var(--bone);
+    color: var(--bad);
+    border-color: var(--bad);
+    box-shadow: 0 5px 0 var(--bad);
+  }
+  .btn.danger:hover { box-shadow: 0 6px 0 var(--bad); }
+  .btn.danger:active { box-shadow: 0 2px 0 var(--bad); }
 
   .btn {
     font-family: 'Fraunces', serif;
@@ -462,9 +520,20 @@
     </select>
   </div>
 
+  <div class="audio-row">
+    <label for="toggle-voice">🔊 語音提示（中文播報）</label>
+    <input type="checkbox" id="toggle-voice" class="toggle" checked>
+  </div>
+
+  <div class="audio-row">
+    <label for="toggle-vibrate">📳 震動提示（部分裝置可用）</label>
+    <input type="checkbox" id="toggle-vibrate" class="toggle" checked>
+  </div>
+
   <div class="controls">
     <button class="btn" id="btn-start">啟動相機</button>
     <button class="btn primary" id="btn-plank" disabled>開始 60 秒棒式</button>
+    <button class="btn danger" id="btn-stop" disabled>關閉相機</button>
   </div>
 
   <div class="metrics-card">
@@ -518,6 +587,15 @@ const state = {
 
   // FPS
   frameTimes: [],
+
+  // Voice & vibration
+  voiceEnabled: true,
+  vibrateEnabled: true,
+  lastSpokenVerdict: null,
+  lastSpokenAt: 0,
+  voiceCooldownMs: 2500,    // don't repeat the same cue too often
+  verdictStableSince: {},   // track how long each verdict has been stable
+  currentStableVerdict: null,
 };
 
 // ============ DOM ============
@@ -530,6 +608,7 @@ const statusPill = $('status-pill');
 const statusText = $('status-text');
 const btnStart = $('btn-start');
 const btnPlank = $('btn-plank');
+const btnStop = $('btn-stop');
 const cameraSelect = $('camera-select');
 const timerPill = $('timer-pill');
 const timerText = $('timer-text');
@@ -538,6 +617,8 @@ const fbStatus = $('feedback-status');
 const fbMessage = $('feedback-message');
 const fbDetail = $('feedback-detail');
 const fpsText = $('fps-text');
+const toggleVoice = $('toggle-voice');
+const toggleVibrate = $('toggle-vibrate');
 
 const metricEls = {
   hip: $('m-hip'),
@@ -881,6 +962,99 @@ function updateFeedback(r) {
   } else {
     showFeedback('bad', r.message, r.detail);
   }
+  maybeSpeak(r);
+  maybeVibrate(r);
+}
+
+// ============ Voice (Web Speech API) ============
+// Speak Mandarin cues so the user can hear feedback while planking and not looking at the screen.
+const SPOKEN_CUES = {
+  good: '姿勢正確，繼續保持',
+  hip_low: '屁股下沉，收緊核心',
+  hip_high: '屁股翹太高，壓低一點',
+  elbow_off: '手肘要在肩膀正下方',
+  no_body: '請調整相機，看不到完整身體',
+};
+
+let zhVoice = null;
+function pickChineseVoice() {
+  if (!('speechSynthesis' in window)) return null;
+  const voices = window.speechSynthesis.getVoices();
+  // Prefer zh-TW > zh-HK > zh-CN > any zh
+  const tw = voices.find(v => /^zh[-_]TW/i.test(v.lang));
+  if (tw) return tw;
+  const hk = voices.find(v => /^zh[-_]HK/i.test(v.lang));
+  if (hk) return hk;
+  const cn = voices.find(v => /^zh[-_]CN/i.test(v.lang));
+  if (cn) return cn;
+  return voices.find(v => /^zh/i.test(v.lang)) || null;
+}
+if ('speechSynthesis' in window) {
+  // voices may load asynchronously
+  speechSynthesis.onvoiceschanged = () => { zhVoice = pickChineseVoice(); };
+  zhVoice = pickChineseVoice();
+}
+
+function speak(text) {
+  if (!('speechSynthesis' in window)) return;
+  // Cancel anything currently being said so latest cue wins
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'zh-TW';
+  if (zhVoice) u.voice = zhVoice;
+  u.rate = 1.05;
+  u.pitch = 1.0;
+  u.volume = 1.0;
+  speechSynthesis.speak(u);
+}
+
+// Only speak when:
+// - voice is enabled
+// - the verdict has been stable for >= 0.6s (avoid speaking on brief flickers)
+// - we haven't just spoken the same verdict
+function maybeSpeak(r) {
+  if (!state.voiceEnabled) return;
+
+  const now = performance.now();
+  if (state.currentStableVerdict !== r.verdict) {
+    state.currentStableVerdict = r.verdict;
+    state.verdictStableSince[r.verdict] = now;
+    return;
+  }
+  const stableFor = now - (state.verdictStableSince[r.verdict] || now);
+  if (stableFor < 600) return;
+
+  // Cooldown: don't repeat the same cue too often
+  if (state.lastSpokenVerdict === r.verdict && now - state.lastSpokenAt < state.voiceCooldownMs) {
+    return;
+  }
+
+  // For "good" we say it once per achievement, then again every 8s as encouragement
+  if (r.verdict === 'good') {
+    if (state.lastSpokenVerdict === 'good' && now - state.lastSpokenAt < 8000) return;
+  }
+
+  const cue = SPOKEN_CUES[r.verdict];
+  if (!cue) return;
+  speak(cue);
+  state.lastSpokenVerdict = r.verdict;
+  state.lastSpokenAt = now;
+}
+
+// ============ Vibration ============
+// iOS Safari currently ignores navigator.vibrate; Android Chrome supports it.
+function maybeVibrate(r) {
+  if (!state.vibrateEnabled) return;
+  if (!('vibrate' in navigator)) return;
+
+  const now = performance.now();
+  // only vibrate on new bad verdicts, and not too often
+  if (r.verdict === 'good' || r.verdict === 'no_body') return;
+  if (state.lastVibratedVerdict === r.verdict && now - (state.lastVibratedAt || 0) < 3000) return;
+
+  navigator.vibrate([120, 60, 120]); // short double pulse
+  state.lastVibratedVerdict = r.verdict;
+  state.lastVibratedAt = now;
 }
 
 // ============ Plank session ============
@@ -890,7 +1064,17 @@ function handlePlankSession(r, now) {
   const remaining = Math.max(0, state.plankDuration - elapsed);
   timerText.textContent = (remaining / 1000).toFixed(1);
 
+  // Voice countdown for last 5 seconds
+  const remainingSec = Math.ceil(remaining / 1000);
+  if (state.voiceEnabled && remainingSec > 0 && remainingSec <= 5) {
+    if (state.lastCountdownSpoken !== remainingSec) {
+      state.lastCountdownSpoken = remainingSec;
+      speak(String(remainingSec));
+    }
+  }
+
   if (remaining <= 0) {
+    state.lastCountdownSpoken = null;
     endPlankSession();
   }
 }
@@ -901,14 +1085,20 @@ function startPlankSession() {
   timerPill.style.display = 'inline-flex';
   btnPlank.textContent = '結束本組';
   btnPlank.classList.remove('primary');
+  if (state.voiceEnabled) speak('開始，撐住六十秒');
 }
 
 function endPlankSession() {
+  const wasActive = state.plankActive;
   state.plankActive = false;
   timerPill.style.display = 'none';
   btnPlank.textContent = '開始 60 秒棒式';
   btnPlank.classList.add('primary');
   showFeedback('good', '本組完成！🎉', '繼續累積點數解鎖狗狗新衣～');
+  if (wasActive && state.voiceEnabled) speak('完成，做得好！');
+  if (wasActive && state.vibrateEnabled && 'vibrate' in navigator) {
+    navigator.vibrate([200, 100, 200, 100, 400]);
+  }
 }
 
 // ============ Event handlers ============
@@ -930,6 +1120,7 @@ btnStart.addEventListener('click', async () => {
 
     placeholder.classList.add('hidden');
     btnPlank.disabled = false;
+    btnStop.disabled = false;
     btnStart.textContent = '重啟相機';
     btnStart.disabled = false;
 
@@ -937,11 +1128,78 @@ btnStart.addEventListener('click', async () => {
     state.lastTime = -1;
     setStatus('偵測中', 'live');
     requestAnimationFrame(predictLoop);
+
+    // Tip: speak once so iOS unlocks audio (it requires user gesture context)
+    if (state.voiceEnabled) speak('準備就緒，請擺好棒式姿勢');
   } catch (err) {
     console.error(err);
     setStatus('啟動失敗：' + err.message, 'error');
     btnStart.textContent = '重試';
     btnStart.disabled = false;
+  }
+});
+
+btnStop.addEventListener('click', () => {
+  stopEverything();
+});
+
+function stopEverything() {
+  state.running = false;
+  state.plankActive = false;
+
+  // Stop camera tracks
+  if (state.videoStream) {
+    state.videoStream.getTracks().forEach(t => t.stop());
+    state.videoStream = null;
+  }
+  video.srcObject = null;
+
+  // Cancel any speech
+  if ('speechSynthesis' in window) speechSynthesis.cancel();
+
+  // Reset overlay & UI
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  feedback.style.display = 'none';
+  timerPill.style.display = 'none';
+  placeholder.classList.remove('hidden');
+
+  btnPlank.disabled = true;
+  btnPlank.textContent = '開始 60 秒棒式';
+  btnPlank.classList.add('primary');
+  btnStop.disabled = true;
+  btnStart.textContent = '啟動相機';
+
+  // Reset metrics
+  setMetric(metricEls.hip, null, '°');
+  setMetric(metricEls.shoulder, null, '%');
+  setMetric(metricEls.visibility, null, '%');
+  setMetric(metricEls.state, '—', '');
+  fpsText.textContent = '— fps';
+
+  // Reset speech state
+  state.lastSpokenVerdict = null;
+  state.lastSpokenAt = 0;
+  state.currentStableVerdict = null;
+  state.verdictStableSince = {};
+  state.hipAngleHistory = [];
+
+  setStatus('已關閉', 'warn');
+}
+
+toggleVoice.addEventListener('change', (e) => {
+  state.voiceEnabled = e.target.checked;
+  if (!state.voiceEnabled && 'speechSynthesis' in window) {
+    speechSynthesis.cancel();
+  } else if (state.voiceEnabled) {
+    // Test phrase so user knows voice is on (also unlocks iOS audio context)
+    speak('語音提示已開啟');
+  }
+});
+
+toggleVibrate.addEventListener('change', (e) => {
+  state.vibrateEnabled = e.target.checked;
+  if (state.vibrateEnabled && 'vibrate' in navigator) {
+    navigator.vibrate(80);
   }
 });
 
